@@ -84,17 +84,22 @@ def nice(v):
 BILLS = ["COKE", "PEPSI", "NESTLE", "RED BULL", "SPARKLETT", "COLA NEXT", "GOURMET", "PAKOLA"]
 
 def weekly_table(raw, target, today, base=None):
-    """Weeks are 7-day blocks counted from the first survey date. One store = one visit per week."""
+    """7-day weeks ending on `today` (present week = today-6 .. today), counted backwards.
+    One store = one visit per week."""
     base = raw if base is None else base
-    first = base.date.min()
-    last = max(base.date.max(), pd.Timestamp(today).normalize())
-    n = int((last - first).days // 7) + 1
+    t = pd.Timestamp(today).normalize()
+    first, last = base.date.min(), max(base.date.max(), t)
+    jmin = int(np.floor(((first - t).days + 6) / 7))
+    jmax = int(np.ceil((last - t).days / 7))
+    start0 = t + pd.Timedelta(days=7*jmin - 6)
     month_count, weeks = {}, []
-    for i in range(n):
-        st_, en = first + pd.Timedelta(days=7*i), first + pd.Timedelta(days=7*i+6)
-        month_count[st_.strftime("%b")] = month_count.get(st_.strftime("%b"), 0) + 1
-        weeks.append((i, f"{st_:%b}W{month_count[st_.strftime('%b')]}", st_, en))
-    raw = raw.assign(widx=((raw.date - first).dt.days // 7))
+    for i, j in enumerate(range(jmin, jmax + 1)):
+        en = t + pd.Timedelta(days=7*j)
+        st_ = en - pd.Timedelta(days=6)
+        m = st_.strftime("%b")
+        month_count[m] = month_count.get(m, 0) + 1
+        weeks.append((i, f"{m}W{month_count[m]}", st_, en))
+    raw = raw.assign(widx=((raw.date - start0).dt.days // 7))
     city_auditor = base.groupby("city").auditor.agg(lambda s: ", ".join(sorted(set(s.dropna().astype(str)))))
     rows = []
     for i, label, a, b in weeks:
@@ -106,7 +111,7 @@ def weekly_table(raw, target, today, base=None):
             row = {"Week": label, "Date range": f"{a:%d %b} – {b:%d %b}", "City Name": city,
                    "Auditor Name": aud, "W.S Outlet Target": target, "Achieved": done,
                    "Balance": max(target - done, 0), "Achieved %": round(done / target * 100) if target else 0,
-                   "No of bills": len(c), "Present week": a <= pd.Timestamp(today).normalize() <= b, "_start": a, "_end": b}
+                   "No of bills": len(c), "Present week": a <= t <= b, "_start": a, "_end": b}
             for k in BILLS:
                 row[k] = int((c.bill_company == k).sum())
             rows.append(row)
@@ -144,7 +149,7 @@ limit = st.sidebar.number_input("Distance limit (metres)", 10, 5000, 50, 10)
 allv = build_visits(df, limit)  # masters are fixed before filtering
 v, rawf = allv, df
 target = st.sidebar.number_input("Weekly target per city", 1, 500, 20)
-today = pd.Timestamp.today()
+today = pd.Timestamp(st.sidebar.date_input("Present week ends on", pd.Timestamp.today().date()))
 grid = weekly_table(df, target, today, df).drop_duplicates("Week")
 wlabel = {w: f"{w}  ({d})" for w, d in zip(grid.Week, grid["Date range"])}
 wsel = st.sidebar.multiselect("Week (empty = all weeks)", list(wlabel), format_func=wlabel.get)
@@ -183,7 +188,7 @@ with t0:
         wk = wk[wk.Week.isin(wsel)]
     labels = list(dict.fromkeys(wk.Week))
     cur = wk[wk["Present week"]].Week.iloc[0] if wk["Present week"].any() else labels[-1]
-    st.caption("Week 1 starts on the first survey date; each week is 7 days. A store visited many times in a week counts once. "
+    st.caption("The present week is the 7 days ending on the date chosen in the sidebar (default today); earlier weeks count back from it. A store visited many times in a week counts once. "
                "Bills = number of bill entries (one per company bill).")
     pick = st.selectbox("Week", labels, index=labels.index(cur),
                         format_func=lambda x: f"{x}  ({wk[wk.Week == x]['Date range'].iloc[0]})" + ("  ◀ present week" if x == cur else ""))
