@@ -1,0 +1,256 @@
+import io
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+SHEET = "PEPSICO Wholesale Rates"
+COLS = {"city": "1.0 City", "auditor": "1.1 Auditor Name", "id": "1.2 Wholesaler ID",
+        "name": "Wholesaler Name", "lat": "_1.4 Shop Location (Lat / Long)_latitude",
+        "lon": "_1.4 Shop Location (Lat / Long)_longitude",
+        "acc": "_1.4 Shop Location (Lat / Long)_precision",
+        "date": "2.0 Survey Date", "start": "start"}
+RED, GREEN, BLUE = "#e32934", "#16a34a", "#004b93"
+
+def haversine(lat1, lon1, lat2, lon2):
+    lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
+    a = np.sin((lat2-lat1)/2)**2 + np.cos(lat1)*np.cos(lat2)*np.sin((lon2-lon1)/2)**2
+    return 2 * 6371000 * np.arcsin(np.sqrt(a))
+
+@st.cache_data
+def load(data):
+    raw = pd.read_excel(io.BytesIO(data), sheet_name=SHEET)
+    df = raw[list(COLS.values())].rename(columns={v: k for k, v in COLS.items()})
+    bill_cols = [c for c in raw.columns if str(c).startswith("2.1 Bills Available/")]
+    df["bill_company"] = raw[bill_cols].apply(
+        lambda r: next((c.split("/", 1)[1] for c in bill_cols if r[c] == 1), None), axis=1) if bill_cols else None
+    df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.normalize()
+    for c in ("lat", "lon", "acc"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["id"] = df["id"].astype("string").str.strip().str.upper()
+    bad = df[["id", "date", "lat", "lon"]].isna().any(axis=1)
+    return df[~bad].copy(), int(bad.sum())
+
+def build_visits(df, limit):
+    """One visit = one store on one survey date. First date is the master."""
+    keys = ["id", "date"]
+    v = df.groupby(keys, as_index=False).agg(
+        city=("city", "first"), name=("name", "first"),
+        auditor=("auditor", lambda s: ", ".join(sorted(set(s.dropna().astype(str))))),
+        lat=("lat", "median"), lon=("lon", "median"), acc=("acc", "median"), rows=("lat", "size"))
+    m = df.merge(v[keys + ["lat", "lon"]], on=keys, suffixes=("", "_v"))
+    m["spread"] = haversine(m.lat, m.lon, m.lat_v, m.lon_v)
+    v = v.merge(m.groupby(keys, as_index=False)["spread"].max(), on=keys)
+    v = v.sort_values(keys).reset_index(drop=True)
+    g = v.groupby("id")
+    v["visit_no"] = g.cumcount() + 1
+    for c in ("date", "lat", "lon", "auditor"):
+        v["master_" + c] = g[c].transform("first")
+    v["distance_m"] = haversine(v.master_lat, v.master_lon, v.lat, v.lon).round(1)
+    v["status"] = np.select([v.visit_no == 1, v.distance_m > limit], ["Master", "Outside"], "Within")
+    return v
+
+def store_summary(v):
+    rows = []
+    for sid, s in v.groupby("id"):
+        later = s[s.visit_no > 1]
+        out = later[later.status == "Outside"]
+        first = s.iloc[0]
+        if later.empty:
+            result, text = "Only one visit", f"Visited once on {first.date:%d %b}; nothing to compare."
+        else:
+            result = "Flagged" if len(out) else "OK"
+            parts = [f"{r.date:%d %b}: {r.distance_m:,.0f} m ({r.auditor})" for r in out.itertuples()]
+            text = (f"Master {first.date:%d %b}. " +
+                    ("Moved beyond limit on " + "; ".join(parts) if parts
+                     else f"All {len(later)} later visit(s) within limit."))
+        rows.append({"Store ID": sid, "Store": first["name"], "City": first.city, "Visits": len(s),
+                     "Outside visits": len(out), "Max distance (m)": later.distance_m.max(),
+                     "Result": result, "Summary": text})
+    return pd.DataFrame(rows).sort_values("Max distance (m)", ascending=False, na_position="last")
+
+def nice(v):
+    t = v[["id", "name", "city", "visit_no", "master_date", "master_auditor", "date", "auditor",
+           "distance_m", "status", "acc", "spread", "lat", "lon", "master_lat", "master_lon", "rows"]].copy()
+    for c in ("date", "master_date"):
+        t[c] = t[c].dt.strftime("%d-%b-%Y")
+    t[["acc", "spread"]] = t[["acc", "spread"]].round(1)
+    t.columns = ["Store ID", "Store", "City", "Visit #", "Master date", "Master auditor", "Visit date",
+                 "Auditor", "Distance (m)", "Status", "GPS accuracy (m)", "Same-day spread (m)",
+                 "Lat", "Lon", "Master lat", "Master lon", "Rows"]
+    return t
+
+
+BILLS = ["COKE", "PEPSI", "NESTLE", "RED BULL", "SPARKLETT", "COLA NEXT", "GOURMET", "PAKOLA"]
+
+def weekly_table(raw, target, today, base=None):
+    """Weeks are 7-day blocks counted from the first survey date. One store = one visit per week."""
+    base = raw if base is None else base
+    first = base.date.min()
+    last = max(base.date.max(), pd.Timestamp(today).normalize())
+    n = int((last - first).days // 7) + 1
+    month_count, weeks = {}, []
+    for i in range(n):
+        st_, en = first + pd.Timedelta(days=7*i), first + pd.Timedelta(days=7*i+6)
+        month_count[st_.strftime("%b")] = month_count.get(st_.strftime("%b"), 0) + 1
+        weeks.append((i, f"{st_:%b}W{month_count[st_.strftime('%b')]}", st_, en))
+    raw = raw.assign(widx=((raw.date - first).dt.days // 7))
+    city_auditor = base.groupby("city").auditor.agg(lambda s: ", ".join(sorted(set(s.dropna().astype(str)))))
+    rows = []
+    for i, label, a, b in weeks:
+        w = raw[raw.widx == i]
+        for city in sorted(base.city.dropna().unique()):
+            c = w[w.city == city]
+            aud = ", ".join(sorted(set(c.auditor.dropna().astype(str)))) or city_auditor[city]
+            done = c.id.nunique()
+            row = {"Week": label, "Date range": f"{a:%d %b} – {b:%d %b}", "City Name": city,
+                   "Auditor Name": aud, "W.S Outlet Target": target, "Achieved": done,
+                   "Balance": max(target - done, 0), "Achieved %": round(done / target * 100) if target else 0,
+                   "No of bills": len(c), "Present week": a <= pd.Timestamp(today).normalize() <= b, "_start": a, "_end": b}
+            for k in BILLS:
+                row[k] = int((c.bill_company == k).sum())
+            rows.append(row)
+    t = pd.DataFrame(rows)
+    t.insert(0, "S.NO", range(1, len(t) + 1))
+    return t
+
+def card(col, label, value, color):
+    col.markdown(f"<div class='kpi' style='border-top-color:{color}'><span>{label}</span>"
+                 f"<b style='color:{color}'>{value}</b></div>", unsafe_allow_html=True)
+
+st.set_page_config(page_title="PepsiCo Visit Location Audit", page_icon="📍", layout="wide")
+st.markdown("""<style>
+.hero{background:linear-gradient(110deg,#004b93,#0a2a5e 65%,#e32934);color:#fff;padding:24px 28px;border-radius:16px;margin-bottom:16px}
+.hero h1{color:#fff;margin:0;font-size:1.9rem}.hero p{margin:4px 0 0;opacity:.85}
+.kpi{background:#fff;border-radius:12px;border-top:5px solid;padding:12px 16px;box-shadow:0 3px 12px #0002;margin-bottom:8px}
+.kpi span{color:#555;font-size:.85rem;display:block}.kpi b{font-size:1.8rem}
+</style><div class='hero'><h1>📍 PepsiCo Wholesale Visit Location Audit</h1>
+<p>First visit = master location. Every later visit is compared with it.</p></div>""", unsafe_allow_html=True)
+
+file = st.file_uploader("Upload the WS Daily Tracker (.xlsx)", type=["xlsx", "xlsm"])
+if not file:
+    st.info("Upload your tracker to start.")
+    st.stop()
+try:
+    df, skipped = load(file.getvalue())
+except (ValueError, KeyError) as e:
+    st.error(f"Could not read sheet '{SHEET}' or a required column: {e}")
+    st.stop()
+if df.empty:
+    st.warning("No rows with store ID, date and location.")
+    st.stop()
+
+limit = st.sidebar.number_input("Distance limit (metres)", 10, 5000, 50, 10)
+allv = build_visits(df, limit)  # masters are fixed before filtering
+v, rawf = allv, df
+target = st.sidebar.number_input("Weekly target per city", 1, 500, 20)
+today = pd.Timestamp.today()
+grid = weekly_table(df, target, today, df).drop_duplicates("Week")
+wlabel = {w: f"{w}  ({d})" for w, d in zip(grid.Week, grid["Date range"])}
+wsel = st.sidebar.multiselect("Week (empty = all weeks)", list(wlabel), format_func=wlabel.get)
+if wsel:
+    sel = grid[grid.Week.isin(wsel)]
+    inw = lambda d: np.logical_or.reduce([(d >= a) & (d <= b) for a, b in zip(sel._start, sel._end)])
+    v, rawf = v[inw(v.date)], rawf[inw(rawf.date)]
+    if v.empty:
+        st.warning("No visits in the selected week(s).")
+        st.stop()
+for label, col in (("City", "city"), ("Auditor", "auditor"), ("Store ID", "id")):
+    pick = st.sidebar.multiselect(label, sorted(v[col].astype(str).unique()))
+    if pick:
+        v = v[v[col].astype(str).isin(pick)]
+        rawf = rawf[rawf[col].astype(str).isin(pick)]
+if v.empty:
+    st.warning("Nothing matches these filters.")
+    st.stop()
+if skipped:
+    st.warning(f"{skipped} rows skipped (missing ID, date or location).")
+
+summary = store_summary(allv)
+summary = summary[summary["Store ID"].isin(v.id)]
+later, out = v[v.visit_no > 1], v[v.status == "Outside"]
+k = st.columns(5)
+card(k[0], "Stores", v.id.nunique(), BLUE)
+card(k[1], "Repeat visits", len(later), BLUE)
+card(k[2], f"Visits > {limit} m", len(out), RED)
+card(k[3], "Flagged stores", out.id.nunique(), RED)
+card(k[4], "Within limit", f"{(1-len(out)/len(later))*100:.0f}%" if len(later) else "–", GREEN)
+
+t0, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
+with t0:
+    wk = weekly_table(rawf, target, today, df)
+    if wsel:
+        wk = wk[wk.Week.isin(wsel)]
+    labels = list(dict.fromkeys(wk.Week))
+    cur = wk[wk["Present week"]].Week.iloc[0] if wk["Present week"].any() else labels[-1]
+    st.caption("Week 1 starts on the first survey date; each week is 7 days. A store visited many times in a week counts once. "
+               "Bills = number of bill entries (one per company bill).")
+    pick = st.selectbox("Week", labels, index=labels.index(cur),
+                        format_func=lambda x: f"{x}  ({wk[wk.Week == x]['Date range'].iloc[0]})" + ("  ◀ present week" if x == cur else ""))
+    cw = wk[wk.Week == pick]
+    a, b, c, d = st.columns(4)
+    card(a, "Target (all cities)", int(cw["W.S Outlet Target"].sum()), BLUE)
+    card(b, "Achieved", int(cw.Achieved.sum()), GREEN)
+    card(c, "Balance", int(cw.Balance.sum()), RED)
+    card(d, "Bills", int(cw["No of bills"].sum()), BLUE)
+    show = ["S.NO", "Week", "Date range", "City Name", "Auditor Name", "W.S Outlet Target", "Achieved", "Balance",
+            "Achieved %", "No of bills"] + BILLS
+    st.dataframe(cw[show].style.background_gradient(subset=["Achieved %"], cmap="RdYlGn", vmin=0, vmax=100),
+                 hide_index=True, width="stretch")
+    ch = wk.assign(Week=wk.Week + wk["Present week"].map({True: " (now)", False: ""}))
+    st.plotly_chart(px.bar(ch, x="Week", y="Achieved", color="City Name", barmode="group",
+                           title=f"Stores achieved per week (target {target} per city)"), width="stretch")
+    rng = cw.iloc[0]
+    wr = rawf[(rawf.date >= rng._start) & (rawf.date <= rng._end)]
+    aud = wr.groupby(["auditor", "city"]).agg(Stores=("id", "nunique"), Bills=("id", "size"),
+                                              Visit_days=("date", "nunique")).reset_index()
+    aud["Outside limit"] = [int(((v.auditor == a) & (v.city == c) & (v.status == "Outside") &
+                                  (v.date >= rng._start) & (v.date <= rng._end)).sum())
+                            for a, c in zip(aud.auditor, aud.city)]
+    st.markdown(f"**Auditors in {pick}**")
+    st.dataframe(aud.rename(columns={"auditor": "Auditor", "city": "City", "Visit_days": "Visit days"}),
+                 hide_index=True, width="stretch")
+    st.markdown("**All weeks**")
+    st.dataframe(wk[show + ["Present week"]], hide_index=True, width="stretch")
+with t1:
+    if out.empty:
+        st.success("No visit in this selection is beyond the limit.")
+    for r in out.sort_values("distance_m", ascending=False).itertuples():
+        st.error(f"**{r.id} · {r.name}** ({r.city}): master visit {r.master_date:%d %b} by {r.master_auditor}; "
+                 f"visit on {r.date:%d %b} by {r.auditor} was **{r.distance_m:,.0f} m** away.")
+with t2:
+    if len(later):
+        a, b = st.columns(2)
+        for col, key, title in ((a, "city", "City"), (b, "auditor", "Auditor")):
+            g = later.groupby([key, "status"]).size().reset_index(name="visits")
+            col.plotly_chart(px.bar(g, x=key, y="visits", color="status", title=f"Repeat visits by {title}",
+                                    color_discrete_map={"Within": GREEN, "Outside": RED}), width="stretch")
+        st.dataframe(later.groupby("auditor").agg(repeat_visits=("id", "size"),
+                     outside=("status", lambda s: int((s == "Outside").sum())),
+                     max_distance_m=("distance_m", "max")).reset_index(), hide_index=True, width="stretch")
+    else:
+        st.info("No repeat visits in this selection.")
+with t3:
+    order = [i for i in summary["Store ID"]]
+    sid = st.selectbox("Store (largest distance first)", order)
+    s = allv[allv.id == sid]
+    st.info(summary.loc[summary["Store ID"] == sid, "Summary"].iloc[0])
+    fig = px.scatter_map(s.assign(label=s.date.dt.strftime("%d %b")), lat="lat", lon="lon", color="status",
+                         hover_name="label", hover_data=["auditor", "distance_m"], zoom=15, height=450,
+                         color_discrete_map={"Master": BLUE, "Within": GREEN, "Outside": RED},
+                         map_style="open-street-map")
+    fig.update_traces(marker_size=15)
+    st.plotly_chart(fig, width="stretch")
+    st.dataframe(nice(s), hide_index=True, width="stretch")
+with t4:
+    st.dataframe(summary, hide_index=True, width="stretch")
+with t5:
+    st.dataframe(nice(v), hide_index=True, width="stretch")
+
+buf = io.BytesIO()
+with pd.ExcelWriter(buf, engine="openpyxl") as w:
+    weekly_table(rawf, target, today, df).drop(columns=["_start", "_end"]).to_excel(w, sheet_name="Weekly tracker", index=False)
+    nice(out).to_excel(w, sheet_name="Outside limit", index=False)
+    summary.to_excel(w, sheet_name="Store summary", index=False)
+    nice(v).to_excel(w, sheet_name="All visits", index=False)
+st.sidebar.download_button("⬇ Download Excel report", buf.getvalue(), "visit_location_report.xlsx")
