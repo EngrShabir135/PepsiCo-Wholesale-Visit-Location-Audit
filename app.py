@@ -200,8 +200,9 @@ with t0:
     card(d, "Bills", int(cw["No of bills"].sum()), BLUE)
     show = ["S.NO", "Week", "Date range", "City Name", "Auditor Name", "W.S Outlet Target", "Achieved", "Balance",
             "Achieved %", "No of bills"] + BILLS
-    st.dataframe(cw[show].style.background_gradient(subset=["Achieved %"], cmap="RdYlGn", vmin=0, vmax=100),
-                 hide_index=True, width="stretch")
+    st.dataframe(cw[show], hide_index=True, width="stretch",
+                 column_config={"Achieved %": st.column_config.ProgressColumn(
+                     "Achieved %", format="%d%%", min_value=0, max_value=100)})
     ch = wk.assign(Week=wk.Week + wk["Present week"].map({True: " (now)", False: ""}))
     st.plotly_chart(px.bar(ch, x="Week", y="Achieved", color="City Name", barmode="group",
                            title=f"Stores achieved per week (target {target} per city)"), width="stretch")
