@@ -1,3 +1,4 @@
+import datetime as _dt
 import io
 import numpy as np
 import pandas as pd
@@ -11,11 +12,48 @@ COLS = {"city": "1.0 City", "auditor": "1.1 Auditor Name", "id": "1.2 Wholesaler
         "acc": "_1.4 Shop Location (Lat / Long)_precision",
         "date": "2.0 Survey Date", "start": "start"}
 RED, GREEN, BLUE = "#e32934", "#16a34a", "#004b93"
+BILLS = ["COKE", "PEPSI", "NESTLE", "RED BULL", "SPARKLETT", "COLA NEXT", "GOURMET", "PAKOLA"]
+
+# Corrected master locations (Islamabad & Peshawar): store ID -> (lat, lon)
+CORRECTED_GPS = {
+    "ISB-001": (33.572865, 73.05323), "ISB-002": (33.5462601, 73.03646),
+    "ISB-003": (33.5784871, 73.0323352), "ISB-004": (33.5605851, 73.0273196),
+    "ISB-005": (33.6199107, 73.051511), "ISB-006": (33.570222, 73.14345900000001),
+    "ISB-007": (33.57222346, 73.03817789), "ISB-008": (33.48104561, 73.0306253),
+    "ISB-009": (33.5128928, 73.1706995), "ISB-010": (33.6151317, 73.0540214),
+    "ISB-011": (33.5961044, 72.9759979), "ISB-012": (33.6259004, 73.12009101),
+    "ISB-013": (33.5631383, 73.1546873), "ISB-014": (33.6166201, 73.0556702),
+    "ISB-015": (33.6672158, 73.095402), "ISB-016": (33.699462, 73.04127),
+    "ISB-017": (33.629482, 73.041196), "ISB-018": (33.644784, 73.05855),
+    "ISB-019": (33.555537, 73.054449), "ISB-020": (33.025349, 73.607834),
+    "ISB-021": (33.627227, 73.127937), "ISB-022": (33.626318, 73.121113),
+    "ISB-023": (33.570692, 73.143589), "PSH-001": (34.018692, 71.578869),
+    "PSH-002": (34.018678, 71.578552), "PSH-003": (34.018678, 71.578552),
+    "PSH-004": (34.018678, 71.578552), "PSH-005": (34.018678, 71.578552),
+    "PSH-006": (34.018678, 71.578552), "PSH-007": (34.018678, 71.578552),
+    "PSH-008": (34.018678, 71.578552), "PSH-009": (34.018678, 71.578552),
+    "PSH-010": (34.018678, 71.578552), "PSH-011": (34.018678, 71.578552),
+    "PSH-012": (34.018678, 71.578552), "PSH-013": (34.018678, 71.578552),
+    "PSH-014": (34.018678, 71.578552), "PSH-015": (34.018678, 71.578552),
+    "PSH-016": (34.018678, 71.578552), "PSH-017": (34.018678, 71.578552),
+    "PSH-018": (34.018678, 71.578552), "PSH-019": (34.014617, 71.580457),
+    "PSH-020": (34.014436, 71.580828), "PSH-021": (34.014552, 71.580467),
+}
 
 def haversine(lat1, lon1, lat2, lon2):
     lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
     a = np.sin((lat2-lat1)/2)**2 + np.cos(lat1)*np.cos(lat2)*np.sin((lon2-lon1)/2)**2
     return 2 * 6371000 * np.arcsin(np.sqrt(a))
+
+@st.cache_data
+def read_gps(data):
+    """Corrected GPS list with columns 'Outlet -Code', 'LAT', 'LONG'."""
+    g = pd.read_excel(io.BytesIO(data))
+    g.columns = [str(c).strip().upper() for c in g.columns]
+    g = g[["OUTLET -CODE", "LAT", "LONG"]].copy()
+    g[["LAT", "LONG"]] = g[["LAT", "LONG"]].apply(pd.to_numeric, errors="coerce")
+    g = g.dropna()
+    return {str(i).strip().upper(): (a, o) for i, a, o in g.itertuples(index=False)}
 
 @st.cache_data
 def load(data):
@@ -31,8 +69,8 @@ def load(data):
     bad = df[["id", "date", "lat", "lon"]].isna().any(axis=1)
     return df[~bad].copy(), int(bad.sum())
 
-def build_visits(df, limit):
-    """One visit = one store on one survey date. First date is the master."""
+def build_visits(df, limit, fixed):
+    """One visit = one store on one date. Master = corrected GPS if listed, else first visit."""
     keys = ["id", "date"]
     v = df.groupby(keys, as_index=False).agg(
         city=("city", "first"), name=("name", "first"),
@@ -46,47 +84,56 @@ def build_visits(df, limit):
     v["visit_no"] = g.cumcount() + 1
     for c in ("date", "lat", "lon", "auditor"):
         v["master_" + c] = g[c].transform("first")
+    fx = v.id.isin(list(fixed))
+    v.loc[fx, "master_lat"] = [fixed[i][0] for i in v.id[fx]]
+    v.loc[fx, "master_lon"] = [fixed[i][1] for i in v.id[fx]]
+    v.loc[fx, "master_date"] = pd.NaT
+    v.loc[fx, "master_auditor"] = "Corrected GPS list"
+    v["source"] = np.where(fx, "Corrected GPS list", "First visit")
+    v["compared"] = fx | (v.visit_no > 1)  # corrected stores: first visit is checked too
     v["distance_m"] = haversine(v.master_lat, v.master_lon, v.lat, v.lon).round(1)
-    v["status"] = np.select([v.visit_no == 1, v.distance_m > limit], ["Master", "Outside"], "Within")
+    v["status"] = np.select([~v.compared, v.distance_m > limit], ["Master", "Outside"], "Within")
     return v
+
+def master_text(r):
+    if r.source == "First visit":
+        return f"master visit {r.master_date:%d %b} by {r.master_auditor}"
+    return f"corrected master {r.master_lat:.6f}, {r.master_lon:.6f}"
 
 def store_summary(v):
     rows = []
     for sid, s in v.groupby("id"):
-        later = s[s.visit_no > 1]
-        out = later[later.status == "Outside"]
+        checked = s[s.compared]
+        out = checked[checked.status == "Outside"]
         first = s.iloc[0]
-        if later.empty:
+        if checked.empty:
             result, text = "Only one visit", f"Visited once on {first.date:%d %b}; nothing to compare."
         else:
             result = "Flagged" if len(out) else "OK"
             parts = [f"{r.date:%d %b}: {r.distance_m:,.0f} m ({r.auditor})" for r in out.itertuples()]
-            text = (f"Master {first.date:%d %b}. " +
-                    ("Moved beyond limit on " + "; ".join(parts) if parts
-                     else f"All {len(later)} later visit(s) within limit."))
+            text = (master_text(first).capitalize() + ". " +
+                    ("Beyond limit on " + "; ".join(parts) if parts
+                     else f"All {len(checked)} checked visit(s) within limit."))
         rows.append({"Store ID": sid, "Store": first["name"], "City": first.city, "Visits": len(s),
-                     "Outside visits": len(out), "Max distance (m)": later.distance_m.max(),
-                     "Result": result, "Summary": text})
+                     "Master lat": first.master_lat, "Master lon": first.master_lon,
+                     "Master source": first.source, "Outside visits": len(out),
+                     "Max distance (m)": checked.distance_m.max(), "Result": result, "Summary": text})
     return pd.DataFrame(rows).sort_values("Max distance (m)", ascending=False, na_position="last")
 
 def nice(v):
-    t = v[["id", "name", "city", "visit_no", "master_date", "master_auditor", "date", "auditor",
+    t = v[["id", "name", "city", "visit_no", "source", "master_date", "master_auditor", "date", "auditor",
            "distance_m", "status", "acc", "spread", "lat", "lon", "master_lat", "master_lon", "rows"]].copy()
     for c in ("date", "master_date"):
-        t[c] = t[c].dt.strftime("%d-%b-%Y")
+        t[c] = t[c].dt.strftime("%d-%b-%Y").fillna("-")
     t[["acc", "spread"]] = t[["acc", "spread"]].round(1)
-    t.columns = ["Store ID", "Store", "City", "Visit #", "Master date", "Master auditor", "Visit date",
-                 "Auditor", "Distance (m)", "Status", "GPS accuracy (m)", "Same-day spread (m)",
-                 "Lat", "Lon", "Master lat", "Master lon", "Rows"]
+    t.columns = ["Store ID", "Store", "City", "Visit #", "Master source", "Master date", "Master auditor",
+                 "Visit date", "Auditor", "Distance (m)", "Status", "GPS accuracy (m)",
+                 "Same-day spread (m)", "Lat", "Lon", "Master lat", "Master lon", "Rows"]
     return t
 
-
-BILLS = ["COKE", "PEPSI", "NESTLE", "RED BULL", "SPARKLETT", "COLA NEXT", "GOURMET", "PAKOLA"]
-
 def weekly_table(raw, target, today, base=None):
-    """`today` = (start, end) of the present week, chosen by the user. Earlier weeks are 7-day
-    blocks counted back from its start; later weeks (if data goes past it) continue after its end.
-    One store = one visit per week."""
+    """`today` = (start, end) of the present week. Earlier weeks are 7-day blocks counted back
+    from its start; later weeks continue after its end. One store = one visit per week."""
     base = raw if base is None else base
     ps, pe = (pd.Timestamp(x).normalize() for x in today)
     first, last = base.date.min(), base.date.max()
@@ -134,7 +181,7 @@ st.markdown("""<style>
 .kpi{background:#fff;border-radius:12px;border-top:5px solid;padding:12px 16px;box-shadow:0 3px 12px #0002;margin-bottom:8px}
 .kpi span{color:#555;font-size:.85rem;display:block}.kpi b{font-size:1.8rem}
 </style><div class='hero'><h1>📍 PepsiCo Wholesale Visit Location Audit</h1>
-<p>First visit = master location. Every later visit is compared with it.</p></div>""", unsafe_allow_html=True)
+<p>Master = corrected GPS (Islamabad, Peshawar) or the first visit (other stores).</p></div>""", unsafe_allow_html=True)
 
 file = st.file_uploader("Upload the WS Daily Tracker (.xlsx)", type=["xlsx", "xlsm"])
 if not file:
@@ -150,10 +197,15 @@ if df.empty:
     st.stop()
 
 limit = st.sidebar.number_input("Distance limit (metres)", 10, 5000, 50, 10)
-allv = build_visits(df, limit)  # masters are fixed before filtering
+fixed = dict(CORRECTED_GPS)
+for f in st.sidebar.file_uploader("New corrected GPS files (optional)", type=["xlsx"], accept_multiple_files=True):
+    try:
+        fixed.update(read_gps(f.getvalue()))
+    except (ValueError, KeyError) as e:
+        st.sidebar.error(f"{f.name}: needs columns 'Outlet -Code', 'LAT', 'LONG' ({e})")
+allv = build_visits(df, limit, fixed)  # masters are fixed before filtering
 v, rawf = allv, df
 target = st.sidebar.number_input("Weekly target per city", 1, 500, 20)
-import datetime as _dt
 pw_start = st.sidebar.date_input("Present week – start date", _dt.date(2026, 12, 4))
 pw_end = st.sidebar.date_input("Present week – end date", _dt.date(2026, 12, 10))
 if pw_end < pw_start:
@@ -183,10 +235,10 @@ if skipped:
 
 summary = store_summary(allv)
 summary = summary[summary["Store ID"].isin(v.id)]
-later, out = v[v.visit_no > 1], v[v.status == "Outside"]
+later, out = v[v.compared], v[v.status == "Outside"]
 k = st.columns(5)
 card(k[0], "Stores", v.id.nunique(), BLUE)
-card(k[1], "Repeat visits", len(later), BLUE)
+card(k[1], "Visits checked", len(later), BLUE)
 card(k[2], f"Visits > {limit} m", len(out), RED)
 card(k[3], "Flagged stores", out.id.nunique(), RED)
 card(k[4], "Within limit", f"{(1-len(out)/len(later))*100:.0f}%" if len(later) else "–", GREEN)
@@ -232,26 +284,31 @@ with t1:
     if out.empty:
         st.success("No visit in this selection is beyond the limit.")
     for r in out.sort_values("distance_m", ascending=False).itertuples():
-        st.error(f"**{r.id} · {r.name}** ({r.city}): master visit {r.master_date:%d %b} by {r.master_auditor}; "
-                 f"visit on {r.date:%d %b} by {r.auditor} was **{r.distance_m:,.0f} m** away.")
+        st.error(f"**{r.id} · {r.name}** ({r.city}): {master_text(r)}; "
+                 f"visit on {r.date:%d %b} by {r.auditor} at {r.lat:.6f}, {r.lon:.6f} "
+                 f"was **{r.distance_m:,.0f} m** away.")
 with t2:
     if len(later):
         a, b = st.columns(2)
         for col, key, title in ((a, "city", "City"), (b, "auditor", "Auditor")):
             g = later.groupby([key, "status"]).size().reset_index(name="visits")
-            col.plotly_chart(px.bar(g, x=key, y="visits", color="status", title=f"Repeat visits by {title}",
+            col.plotly_chart(px.bar(g, x=key, y="visits", color="status", title=f"Checked visits by {title}",
                                     color_discrete_map={"Within": GREEN, "Outside": RED}), width="stretch")
-        st.dataframe(later.groupby("auditor").agg(repeat_visits=("id", "size"),
+        st.dataframe(later.groupby("auditor").agg(checked_visits=("id", "size"),
                      outside=("status", lambda s: int((s == "Outside").sum())),
                      max_distance_m=("distance_m", "max")).reset_index(), hide_index=True, width="stretch")
     else:
-        st.info("No repeat visits in this selection.")
+        st.info("No visits to compare in this selection.")
 with t3:
-    order = [i for i in summary["Store ID"]]
-    sid = st.selectbox("Store (largest distance first)", order)
+    sid = st.selectbox("Store (largest distance first)", list(summary["Store ID"]))
     s = allv[allv.id == sid]
     st.info(summary.loc[summary["Store ID"] == sid, "Summary"].iloc[0])
-    fig = px.scatter_map(s.assign(label=s.date.dt.strftime("%d %b")), lat="lat", lon="lon", color="status",
+    pts = s.assign(label=s.date.dt.strftime("%d %b"))
+    if s.source.iloc[0] != "First visit":
+        master = pts.iloc[[0]].assign(label="Corrected master", status="Master", distance_m=0.0,
+                                      auditor="-", lat=s.master_lat.iloc[0], lon=s.master_lon.iloc[0])
+        pts = pd.concat([pts, master])
+    fig = px.scatter_map(pts, lat="lat", lon="lon", color="status",
                          hover_name="label", hover_data=["auditor", "distance_m"], zoom=15, height=450,
                          color_discrete_map={"Master": BLUE, "Within": GREEN, "Outside": RED},
                          map_style="open-street-map")
