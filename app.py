@@ -143,7 +143,7 @@ def master_data(v):
 
 def weekly_table(raw, target, today, base=None):
     """`today` = (start, end) of the present week. Earlier weeks are 7-day blocks counted back
-    from its start; later weeks continue after its end. One store = one visit per week."""
+    from its start; later weeks continue after its end. Achieved = number of bill entries."""
     base = raw if base is None else base
     ps, pe = (pd.Timestamp(x).normalize() for x in today)
     first, last = base.date.min(), base.date.max()
@@ -168,7 +168,7 @@ def weekly_table(raw, target, today, base=None):
         for city in sorted(base.city.dropna().unique()):
             c = w[w.city == city]
             aud = ", ".join(sorted(set(c.auditor.dropna().astype(str)))) or city_auditor[city]
-            done = c.id.nunique()
+            done = len(c)  # same as the Excel dashboard: every bill counts
             row = {"Week": label, "Date range": f"{a:%d %b} – {b:%d %b}", "City Name": city,
                    "Auditor Name": aud, "W.S Outlet Target": target, "Achieved": done,
                    "Balance": max(target - done, 0), "Achieved %": round(done / target * 100) if target else 0,
@@ -255,13 +255,12 @@ card(k[4], "Within limit", f"{(1-len(out)/len(later))*100:.0f}%" if len(later) e
 
 t0, tm, td, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "📌 Master data", "📏 Distance comparison", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
 with t0:
-    st.caption("Only survey dates in the sidebar range are counted. Achieved = different stores visited; "
-               "No of bills = bill entries.")
+    st.caption("Only survey dates in the sidebar range are counted. Achieved = number of bills, as in the Excel dashboard.")
     wk = weekly_table(rawf, target, today, df)
     cw = wk[wk["Present week"]]
     a, b, c, d = st.columns(4)
     card(a, "Target (all cities)", int(cw["W.S Outlet Target"].sum()), BLUE)
-    card(b, "Achieved (stores)", int(cw.Achieved.sum()), GREEN)
+    card(b, "Achieved", int(cw.Achieved.sum()), GREEN)
     card(c, "Balance", int(cw.Balance.sum()), RED)
     card(d, "Bills", int(cw["No of bills"].sum()), BLUE)
     show = ["S.NO", "Date range", "City Name", "Auditor Name", "W.S Outlet Target", "Achieved", "Balance",
@@ -279,7 +278,7 @@ with t0:
     with st.expander("Week-by-week history (all survey dates)"):
         hist = weekly_table(history, target, today, df)
         st.plotly_chart(px.bar(hist, x="Date range", y="Achieved", color="City Name", barmode="group",
-                               title=f"Stores achieved (target {target} per city)"), width="stretch")
+                               title=f"Achieved (target {target} per city)"), width="stretch")
         st.dataframe(hist[["Week"] + show[1:]], hide_index=True, width="stretch")
 with tm:
     st.caption("Master location of every store: corrected GPS for Islamabad and Peshawar, "
