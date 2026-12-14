@@ -107,7 +107,7 @@ def store_summary(v):
         out = checked[checked.status == "Outside"]
         first = s.iloc[0]
         if checked.empty:
-            result, text = "Only one visit", f"Visited once on {first.date:%d %b}; nothing to compare."
+            result, text = "Only one visit", f"Only the master visit ({first.date:%d %b}) in these dates; nothing to compare."
         else:
             result = "Flagged" if len(out) else "OK"
             parts = [f"{r.date:%d %b}: {r.distance_m:,.0f} m ({r.auditor})" for r in out.itertuples()]
@@ -216,37 +216,37 @@ for f in st.sidebar.file_uploader("New corrected GPS files (optional)", type=["x
 allv = build_visits(df, limit, fixed)  # masters are fixed before filtering
 v, rawf = allv, df
 target = st.sidebar.number_input("Weekly target per city", 1, 500, 20)
-pw_start = st.sidebar.date_input("Present week – start date", _dt.date(2026, 12, 4))
-pw_end = st.sidebar.date_input("Present week – end date", _dt.date(2026, 12, 10))
+last = df.date.max().date()
+friday = last - _dt.timedelta(days=(last.weekday() - 4) % 7)
+pw_start = st.sidebar.date_input("Survey date – from", friday)
+pw_end = st.sidebar.date_input("Survey date – to", last)
 if pw_end < pw_start:
     st.sidebar.error("End date must be on or after the start date.")
     st.stop()
 today = (pw_start, pw_end)
-grid = weekly_table(df, target, today, df).drop_duplicates("Week")
-wlabel = {w: f"{w}  ({d})" for w, d in zip(grid.Week, grid["Date range"])}
-wsel = st.sidebar.multiselect("Week (empty = all weeks)", list(wlabel), format_func=wlabel.get)
-if wsel:
-    sel = grid[grid.Week.isin(wsel)]
-    inw = lambda d: np.logical_or.reduce([(d >= a) & (d <= b) for a, b in zip(sel._start, sel._end)])
-    v, rawf = v[inw(v.date)], rawf[inw(rawf.date)]
-    if v.empty:
-        st.warning("No visits in the selected week(s).")
-        st.stop()
+inrange = lambda d: d.between(pd.Timestamp(pw_start), pd.Timestamp(pw_end))
+history = df  # all dates, used only for the week-by-week history
+v, rawf = v[inrange(v.date)], rawf[inrange(rawf.date)]
+if v.empty:
+    st.warning("No visits between these survey dates.")
+    st.stop()
 for label, col in (("City", "city"), ("Auditor", "auditor"), ("Store ID", "id")):
     pick = st.sidebar.multiselect(label, sorted(v[col].astype(str).unique()))
     if pick:
         v = v[v[col].astype(str).isin(pick)]
         rawf = rawf[rawf[col].astype(str).isin(pick)]
+        history = history[history[col].astype(str).isin(pick)]
 if v.empty:
     st.warning("Nothing matches these filters.")
     st.stop()
 if skipped:
     st.warning(f"{skipped} rows skipped (missing ID, date or location).")
 
-summary = store_summary(allv)
-summary = summary[summary["Store ID"].isin(v.id)]
+summary = store_summary(v)
 later, out = v[v.compared], v[v.status == "Outside"]
-k = st.columns(5)
+st.caption(f"Survey date: {pw_start:%d %b %Y} to {pw_end:%d %b %Y}")
+k = st.columns(6)
+card(k[5], "Bills", len(rawf), BLUE)
 card(k[0], "Stores", v.id.nunique(), BLUE)
 card(k[1], "Visits checked", len(later), BLUE)
 card(k[2], f"Visits > {limit} m", len(out), RED)
@@ -255,44 +255,35 @@ card(k[4], "Within limit", f"{(1-len(out)/len(later))*100:.0f}%" if len(later) e
 
 t0, tm, td, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "📌 Master data", "📏 Distance comparison", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
 with t0:
+    st.caption("Only survey dates in the sidebar range are counted. Achieved = different stores visited; "
+               "No of bills = bill entries.")
     wk = weekly_table(rawf, target, today, df)
-    if wsel:
-        wk = wk[wk.Week.isin(wsel)]
-    labels = list(dict.fromkeys(wk.Week))
-    cur = wk[wk["Present week"]].Week.iloc[0] if wk["Present week"].any() else labels[-1]
-    st.caption("The present week is the start/end date you set in the sidebar; earlier weeks are 7-day blocks counted back from its start. A store visited many times in a week counts once. "
-               "Bills = number of bill entries (one per company bill).")
-    pick = st.selectbox("Week", labels, index=labels.index(cur),
-                        format_func=lambda x: f"{x}  ({wk[wk.Week == x]['Date range'].iloc[0]})" + ("  ◀ present week" if x == cur else ""))
-    cw = wk[wk.Week == pick]
+    cw = wk[wk["Present week"]]
     a, b, c, d = st.columns(4)
     card(a, "Target (all cities)", int(cw["W.S Outlet Target"].sum()), BLUE)
-    card(b, "Achieved", int(cw.Achieved.sum()), GREEN)
+    card(b, "Achieved (stores)", int(cw.Achieved.sum()), GREEN)
     card(c, "Balance", int(cw.Balance.sum()), RED)
     card(d, "Bills", int(cw["No of bills"].sum()), BLUE)
-    show = ["S.NO", "Week", "Date range", "City Name", "Auditor Name", "W.S Outlet Target", "Achieved", "Balance",
+    show = ["S.NO", "Date range", "City Name", "Auditor Name", "W.S Outlet Target", "Achieved", "Balance",
             "Achieved %", "No of bills"] + BILLS
     st.dataframe(cw[show], hide_index=True, width="stretch",
                  column_config={"Achieved %": st.column_config.ProgressColumn(
                      "Achieved %", format="%d%%", min_value=0, max_value=100)})
-    ch = wk.assign(Week=wk.Week + wk["Present week"].map({True: " (now)", False: ""}))
-    st.plotly_chart(px.bar(ch, x="Week", y="Achieved", color="City Name", barmode="group",
-                           title=f"Stores achieved per week (target {target} per city)"), width="stretch")
-    rng = cw.iloc[0]
-    wr = rawf[(rawf.date >= rng._start) & (rawf.date <= rng._end)]
-    aud = wr.groupby(["auditor", "city"]).agg(Stores=("id", "nunique"), Bills=("id", "size"),
-                                              Visit_days=("date", "nunique")).reset_index()
-    aud["Outside limit"] = [int(((v.auditor == a) & (v.city == c) & (v.status == "Outside") &
-                                  (v.date >= rng._start) & (v.date <= rng._end)).sum())
+    aud = rawf.groupby(["auditor", "city"]).agg(Stores=("id", "nunique"), Bills=("id", "size"),
+                                                Visit_days=("date", "nunique")).reset_index()
+    aud["Outside limit"] = [int(((v.auditor == a) & (v.city == c) & (v.status == "Outside")).sum())
                             for a, c in zip(aud.auditor, aud.city)]
-    st.markdown(f"**Auditors in {pick}**")
+    st.markdown("**Auditors in these dates**")
     st.dataframe(aud.rename(columns={"auditor": "Auditor", "city": "City", "Visit_days": "Visit days"}),
                  hide_index=True, width="stretch")
-    st.markdown("**All weeks**")
-    st.dataframe(wk[show + ["Present week"]], hide_index=True, width="stretch")
+    with st.expander("Week-by-week history (all survey dates)"):
+        hist = weekly_table(history, target, today, df)
+        st.plotly_chart(px.bar(hist, x="Date range", y="Achieved", color="City Name", barmode="group",
+                               title=f"Stores achieved (target {target} per city)"), width="stretch")
+        st.dataframe(hist[["Week"] + show[1:]], hide_index=True, width="stretch")
 with tm:
     st.caption("Master location of every store: corrected GPS for Islamabad and Peshawar, "
-               "first visit for other stores. Week and auditor filters do not change this list.")
+               "first visit for other stores. Date and auditor filters do not change this list.")
     md = master_data(allv)
     cities = st.multiselect("City (empty = all)", sorted(md.City.dropna().unique()), key="master_city")
     if cities:
@@ -342,11 +333,11 @@ with t2:
         st.info("No visits to compare in this selection.")
 with t3:
     sid = st.selectbox("Store (largest distance first)", list(summary["Store ID"]))
-    s = allv[allv.id == sid]
+    s = v[v.id == sid]
     st.info(summary.loc[summary["Store ID"] == sid, "Summary"].iloc[0])
     pts = s.assign(label=s.date.dt.strftime("%d %b"))
-    if s.source.iloc[0] != "First visit":
-        master = pts.iloc[[0]].assign(label="Corrected master", status="Master", distance_m=0.0,
+    if not (s.status == "Master").any():
+        master = pts.iloc[[0]].assign(label="Master location", status="Master", distance_m=0.0,
                                       auditor="-", lat=s.master_lat.iloc[0], lon=s.master_lon.iloc[0])
         pts = pd.concat([pts, master])
     fig = px.scatter_map(pts, lat="lat", lon="lon", color="status",
@@ -363,7 +354,7 @@ with t5:
 
 buf = io.BytesIO()
 with pd.ExcelWriter(buf, engine="openpyxl") as w:
-    weekly_table(rawf, target, today, df).drop(columns=["_start", "_end"]).to_excel(w, sheet_name="Weekly tracker", index=False)
+    weekly_table(rawf, target, today, df).query("`Present week`").drop(columns=["_start", "_end"]).to_excel(w, sheet_name="Weekly tracker", index=False)
     master_data(allv).to_excel(w, sheet_name="Master data", index=False)
     nice(out).to_excel(w, sheet_name="Outside limit", index=False)
     summary.to_excel(w, sheet_name="Store summary", index=False)
