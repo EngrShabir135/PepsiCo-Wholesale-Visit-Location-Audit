@@ -131,6 +131,16 @@ def nice(v):
                  "Same-day spread (m)", "Lat", "Lon", "Master lat", "Master lon", "Rows"]
     return t
 
+def master_data(v):
+    """One row per store: the location every visit is compared with."""
+    f = v[v.visit_no == 1]  # v is sorted by store and date
+    t = pd.DataFrame({
+        "Store ID": f.id, "Store": f["name"], "City": f.city,
+        "Master lat": f.master_lat, "Master long": f.master_lon, "Master source": f.source,
+        "First visit date": f.date.dt.strftime("%d-%b-%Y"), "First visit auditor": f.auditor})
+    t["Map"] = [f"https://www.google.com/maps?q={a:.6f},{o:.6f}" for a, o in zip(f.master_lat, f.master_lon)]
+    return t
+
 def weekly_table(raw, target, today, base=None):
     """`today` = (start, end) of the present week. Earlier weeks are 7-day blocks counted back
     from its start; later weeks continue after its end. One store = one visit per week."""
@@ -243,7 +253,7 @@ card(k[2], f"Visits > {limit} m", len(out), RED)
 card(k[3], "Flagged stores", out.id.nunique(), RED)
 card(k[4], "Within limit", f"{(1-len(out)/len(later))*100:.0f}%" if len(later) else "–", GREEN)
 
-t0, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
+t0, tm, td, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "📌 Master data", "📏 Distance comparison", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
 with t0:
     wk = weekly_table(rawf, target, today, df)
     if wsel:
@@ -280,6 +290,37 @@ with t0:
                  hide_index=True, width="stretch")
     st.markdown("**All weeks**")
     st.dataframe(wk[show + ["Present week"]], hide_index=True, width="stretch")
+with tm:
+    st.caption("Master location of every store: corrected GPS for Islamabad and Peshawar, "
+               "first visit for other stores. Week and auditor filters do not change this list.")
+    md = master_data(allv)
+    cities = st.multiselect("City (empty = all)", sorted(md.City.dropna().unique()), key="master_city")
+    if cities:
+        md = md[md.City.isin(cities)]
+    st.markdown(f"**{len(md)} stores**")
+    st.dataframe(md, hide_index=True, width="stretch", column_config={
+        "Master lat": st.column_config.NumberColumn(format="%.6f"),
+        "Master long": st.column_config.NumberColumn(format="%.6f"),
+        "Map": st.column_config.LinkColumn(display_text="Open map")})
+    st.download_button("⬇ Download master data", md.to_csv(index=False).encode("utf-8-sig"),
+                       "master_data.csv", "text/csv")
+with td:
+    st.caption(f"Database (master) location compared with each visit. Change the distance limit "
+               f"(now {limit} m) or other filters in the sidebar.")
+    only_over = st.toggle(f"Show only visits more than {limit} m away", value=True)
+    cmp = (out if only_over else later).sort_values("distance_m", ascending=False)
+    st.markdown(f"**{len(cmp)} visit(s) · {cmp.id.nunique()} store(s)**")
+    table = pd.DataFrame({
+        "Store ID": cmp.id, "Store": cmp["name"], "City": cmp.city, "Auditor": cmp.auditor,
+        "Visit date": cmp.date.dt.strftime("%d-%b-%Y"),
+        "Database lat": cmp.master_lat, "Database long": cmp.master_lon,
+        "Visit lat": cmp.lat, "Visit long": cmp.lon,
+        "Distance (m)": cmp.distance_m,
+        "Over limit by (m)": (cmp.distance_m - limit).clip(lower=0).round(1),
+        "Result": cmp.status.map({"Outside": "🔴 Outside", "Within": "🟢 Within"})})
+    coord = st.column_config.NumberColumn(format="%.6f")
+    st.dataframe(table, hide_index=True, width="stretch",
+                 column_config={c: coord for c in ("Database lat", "Database long", "Visit lat", "Visit long")})
 with t1:
     if out.empty:
         st.success("No visit in this selection is beyond the limit.")
@@ -323,6 +364,7 @@ with t5:
 buf = io.BytesIO()
 with pd.ExcelWriter(buf, engine="openpyxl") as w:
     weekly_table(rawf, target, today, df).drop(columns=["_start", "_end"]).to_excel(w, sheet_name="Weekly tracker", index=False)
+    master_data(allv).to_excel(w, sheet_name="Master data", index=False)
     nice(out).to_excel(w, sheet_name="Outside limit", index=False)
     summary.to_excel(w, sheet_name="Store summary", index=False)
     nice(v).to_excel(w, sheet_name="All visits", index=False)
