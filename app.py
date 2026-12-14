@@ -3,6 +3,7 @@ import io
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 SHEET = "PEPSICO Wholesale Rates"
@@ -253,7 +254,7 @@ card(k[2], f"Visits > {limit} m", len(out), RED)
 card(k[3], "Flagged stores", out.id.nunique(), RED)
 card(k[4], "Within limit", f"{(1-len(out)/len(later))*100:.0f}%" if len(later) else "–", GREEN)
 
-t0, tm, td, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "📌 Master data", "📏 Distance comparison", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
+t0, tm, td, tg, t1, t2, t3, t4, t5 = st.tabs(["📅 Weekly tracker", "📌 Master data", "📏 Distance comparison", "🗺 Difference map", "🚩 Flagged", "📊 Overview", "🏪 Store detail", "📋 Store summary", "🗂 All visits"])
 with t0:
     st.caption("Only survey dates in the sidebar range are counted. Achieved = number of bills, as in the Excel dashboard.")
     wk = weekly_table(rawf, target, today, df)
@@ -311,6 +312,49 @@ with td:
     coord = st.column_config.NumberColumn(format="%.6f")
     st.dataframe(table, hide_index=True, width="stretch",
                  column_config={c: coord for c in ("Database lat", "Database long", "Visit lat", "Visit long")})
+with tg:
+    if out.empty:
+        st.success(f"No visit in this selection is more than {limit} m from its master location.")
+    else:
+        st.caption(f"Blue = actual shop (master). Red = new visit. Only visits more than {limit} m away.")
+        far = out.sort_values("distance_m", ascending=False)
+        names = dict(zip(far.id, far["name"]))
+        a, b = st.columns([3, 1])
+        one = a.selectbox("Shop", ["All shops"] + list(names),
+                          format_func=lambda x: x if x == "All shops" else f"{x} · {names[x]}")
+        style = b.radio("Map type", ["Street", "Satellite"], horizontal=True)
+        m = far if one == "All shops" else far[far.id == one]
+        fig = go.Figure()
+        fig.add_trace(go.Scattermap(
+            lat=[x for r in m.itertuples() for x in (r.master_lat, r.lat, None)],
+            lon=[x for r in m.itertuples() for x in (r.master_lon, r.lon, None)],
+            mode="lines", line=dict(color=RED, width=3), name="Difference", hoverinfo="skip"))
+        for lat, lon, color, size, label, pos, tag in (
+                ("master_lat", "master_lon", BLUE, 18, "Actual shop (master)", "top center", " (Master)"),
+                ("lat", "lon", RED, 12, "New visit", "bottom center", " (Compared)")):
+            text = [f"{r.id} · {r.name}<br>{label}<br>Visit {r.date:%d %b} by {r.auditor}"
+                    f"<br>Difference: {r.distance_m:,.0f} m" for r in m.itertuples()]
+            fig.add_trace(go.Scattermap(lat=m[lat], lon=m[lon], mode="markers+text", name=label,
+                                        marker=dict(size=size, color=color), hovertext=text, hoverinfo="text",
+                                        text=[f"{r.id} {r.name}{tag}" for r in m.itertuples()],
+                                        textposition=pos, textfont=dict(size=14, color=color)))
+        lats, lons = pd.concat([m.lat, m.master_lat]), pd.concat([m.lon, m.master_lon])
+        span = max(lats.max() - lats.min(), lons.max() - lons.min(), 0.001)
+        cfg = dict(center=dict(lat=(lats.max() + lats.min()) / 2, lon=(lons.max() + lons.min()) / 2),
+                   zoom=float(np.clip(np.log2(360 / span) - 0.3, 3, 17)), style="open-street-map")
+        if style == "Satellite":
+            cfg.update(style="carto-positron", layers=[dict(
+                below="traces", sourcetype="raster", sourceattribution="Esri World Imagery",
+                source=["https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"])])
+        fig.update_layout(map=cfg, height=600, margin=dict(l=0, r=0, t=0, b=0), legend=dict(orientation="h"))
+        st.plotly_chart(fig, width="stretch", config={"scrollZoom": True})
+        links = [f"https://www.google.com/maps/dir/{r.master_lat},{r.master_lon}/{r.lat},{r.lon}"
+                 for r in m.itertuples()]
+        st.dataframe(pd.DataFrame({"Store ID": m.id, "Store": m["name"], "City": m.city,
+                                   "Visit date": m.date.dt.strftime("%d-%b-%Y"), "Auditor": m.auditor,
+                                   "Difference (m)": m.distance_m, "Google Maps": links}),
+                     hide_index=True, width="stretch",
+                     column_config={"Google Maps": st.column_config.LinkColumn(display_text="Open both points")})
 with t1:
     if out.empty:
         st.success("No visit in this selection is beyond the limit.")
